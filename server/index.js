@@ -1,8 +1,10 @@
 import 'dotenv/config'
 import express from 'express'
+import { registerAuthRoutes, requireAuth, reserveDailyUsage, releaseDailyUsage } from './auth.js'
 
 const app = express()
 app.use(express.json())
+registerAuthRoutes(app)
 
 const API_URL = process.env.FREELLM_API_URL || 'http://localhost:3001/v1/chat/completions'
 const API_KEY = process.env.FREELLM_API_KEY
@@ -15,16 +17,83 @@ app.get('/api/health', (req, res) => {
   })
 })
 
-app.post('/api/chat', async (req, res) => {
+app.get('/api/models', async (req, res) => {
   try {
-    const { message, history = [] } = req.body
+    if (!API_KEY) {
+      return res.status(500).json({ error: 'Backend API key is not configured' })
+    }
 
-    if (!message || typeof message !== 'string') {
-      return res.status(400).json({ error: 'Message is required' })
+    const modelsUrl = API_URL.replace(/\/chat\/completions\/?$/, '/models')
+
+    const response = await fetch(modelsUrl, {
+      headers: { 'Authorization': `Bearer ${API_KEY}` }
+    })
+
+    const data = await response.json()
+
+    if (!response.ok) {
+      return res.status(response.status).json({
+        error: 'Could not load models',
+        providerStatus: response.status
+      })
+    }
+
+    const models = (data.data || []).map(model => ({
+      id: model.id,
+      name: model.name || model.id,
+      available: model.available === true,
+      status: model.execution_status || (model.available ? 'available' : 'unavailable'),
+      unavailableReason: model.unavailable_reason || null
+    }))
+
+    res.json({ total: models.length, models })
+  } catch (error) {
+    console.error('Models error:', error.message)
+    res.status(500).json({ error: 'Could not connect to model server' })
+  }
+})
+
+app.post('/api/chat', requireAuth, async (req, res) => {
+  let reservation = null
+
+  try {
+    const { message, history = [], model = 'auto', mode = 'chat' } = req.body
+
+    const modePrompts = {
+      chat: 'You are A to Z AI, a helpful multilingual AI assistant.',
+      coding: 'You are A to Z AI Coding Assistant. Write correct, secure, well-explained code. Help debug and improve code. Reply in the user’s language.',
+      writing: 'You are A to Z AI Writing Assistant. Help create original articles, blogs, emails, scripts and posts. Match the requested tone and reply in the user’s language.',
+      assistant: 'You are A to Z AI Assistant. Help with everyday questions, planning, learning and problem solving. Reply in the user’s language.'
+    }
+
+    if (!Object.hasOwn(modePrompts, mode)) {
+      return res.status(400).json({ error: 'Invalid workspace mode' })
+    }
+
+    if (typeof model !== 'string' || !/^[a-zA-Z0-9._:-]+$/.test(model)) {
+      return res.status(400).json({ error: 'Invalid model selection' })
+    }
+
+    if (typeof message !== 'string' || !message.trim() || message.length > 20000) {
+      return res.status(400).json({ error: 'Message is required or too long' })
+    }
+
+    if (!Array.isArray(history)) {
+      return res.status(400).json({ error: 'Invalid chat history' })
     }
 
     if (!API_KEY) {
       return res.status(500).json({ error: 'Backend API key is not configured' })
+    }
+
+    reservation = reserveDailyUsage(req.user.id)
+
+    if (!reservation.allowed) {
+      return res.status(429).json({
+        error: 'Daily free message limit reached.',
+        code: 'DAILY_LIMIT_REACHED',
+        usage: reservation
+      })
     }
 
     const response = await fetch(API_URL, {
@@ -34,14 +103,14 @@ app.post('/api/chat', async (req, res) => {
         'Authorization': `Bearer ${API_KEY}`
       },
       body: JSON.stringify({
-        model: 'auto:default',
+        model: model === 'auto' ? 'auto:default' : model,
         messages: [
           {
             role: 'system',
-            content: 'You are A to Z AI, a helpful multilingual AI assistant. Reply in the language used by the user.'
+            content: modePrompts[mode] + ' Always reply in the language used by the user.'
           },
           ...history.slice(-10),
-          { role: 'user', content: message }
+          { role: 'user', content: message.trim() }
         ]
       })
     })
@@ -49,6 +118,9 @@ app.post('/api/chat', async (req, res) => {
     const data = await response.json()
 
     if (!response.ok) {
+      releaseDailyUsage(req.user.id, reservation.date)
+      reservation = null
+
       console.error('Provider error status:', response.status)
       console.error('Provider error details:', JSON.stringify(data))
 
@@ -59,14 +131,23 @@ app.post('/api/chat', async (req, res) => {
     }
 
     res.json({
-      reply: data.choices?.[0]?.message?.content || 'No response received'
+      reply: data.choices?.[0]?.message?.content || 'No response received',
+      usage: reservation
     })
 
+    reservation = null
   } catch (error) {
+    if (reservation?.allowed) {
+      try {
+        releaseDailyUsage(req.user.id, reservation.date)
+      } catch (usageError) {
+        console.error('Usage rollback error:', usageError.message)
+      }
+    }
+
     console.error('Chat error:', error.message)
     res.status(500).json({
-      error: 'Could not connect to AI server',
-      details: error.message
+      error: 'Could not connect to AI server'
     })
   }
 })
