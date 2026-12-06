@@ -21,6 +21,7 @@ const statusInfo = {
 function App() {
   const [active, setActive] = useState('Home')
   const [menuOpen, setMenuOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
   const [prompt, setPrompt] = useState('')
   const [chatSessions, setChatSessions] = useState(() => {
     try {
@@ -367,6 +368,24 @@ function App() {
           </button>
         ))}
 
+        <div className="sidebar-history">
+          <div className="sidebar-history-heading">
+            <span>RECENT CHATS</span>
+            <button onClick={createNewChat} title="New chat">＋</button>
+          </div>
+          {chatSessions.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8).map(session => (
+            <button
+              key={session.id}
+              className={session.id === activeChatId ? 'sidebar-chat-item selected' : 'sidebar-chat-item'}
+              onClick={() => { openChat(session); setMenuOpen(false) }}
+            >
+              <span>◈</span>
+              <span className="sidebar-chat-title">{session.title || 'New Chat'}</span>
+            </button>
+          ))}
+          {chatSessions.length === 0 && <small className="sidebar-empty">No conversations yet</small>}
+        </div>
+
         <div className="sidebar-bottom">
           <div className="profile">
             <div className="avatar">A</div>
@@ -384,7 +403,23 @@ function App() {
             <div className="mobile-brand">✦ A to Z AI</div>
           </div>
           <span className="online"><i /> AI SYSTEM READY</span>
-          <button className="profile-btn" onClick={logout}>👤 {user?.name || 'Profile'} · Logout</button>
+          <div className="profile-menu-wrap">
+            <button className="profile-btn" onClick={() => setProfileOpen(v => !v)} aria-expanded={profileOpen}>
+              👤 {user?.name || 'Profile'} ▾
+            </button>
+            {profileOpen && (
+              <div className="profile-dropdown">
+                <div className="profile-dropdown-user">
+                  <b>{user?.name || 'User'}</b>
+                  <small>{user?.email || ''}</small>
+                </div>
+                <div className="profile-dropdown-usage">
+                  Daily usage: {usage ? `${usage.used} / ${usage.dailyLimit}` : 'Loading...'}
+                </div>
+                <button onClick={() => { setProfileOpen(false); logout() }}>↪ Log out</button>
+              </div>
+            )}
+          </div>
         </header>
 
         {['AI Chat', 'AI Coding', 'AI Writing', 'AI Assistant'].includes(active) ? (

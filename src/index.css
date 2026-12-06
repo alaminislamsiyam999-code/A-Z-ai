@@ -92,3 +92,21 @@ footer{text-align:center;padding:35px 10px;color:#666b82;font-size:10px}
     font-size:19px;
   }
 }
+
+/* Sidebar chat history and profile dropdown */
+.sidebar{overflow-y:auto;scrollbar-width:thin;scrollbar-color:#34304c transparent}
+.sidebar-history{margin-top:25px;padding-top:18px;border-top:1px solid #242638}
+.sidebar-history-heading{display:flex;align-items:center;justify-content:space-between;padding:0 8px 10px;color:#85869c;font-size:9px;font-weight:800;letter-spacing:1.5px}
+.sidebar-history-heading button{border:1px solid #393252;background:#211b3b;color:#c7b8ff;border-radius:7px;width:27px;height:25px;font-size:17px}
+.sidebar-chat-item{display:flex;align-items:center;gap:9px;width:100%;padding:10px;border:0;border-radius:8px;background:transparent;color:#999bb1;text-align:left;font-size:11px}
+.sidebar-chat-item:hover,.sidebar-chat-item.selected{background:#211b3b;color:#d4c9ff}
+.sidebar-chat-item>span:first-child{font-size:14px}
+.sidebar-chat-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sidebar-empty{display:block;padding:8px;color:#777b91;font-size:10px}
+.profile-menu-wrap{position:relative}
+.profile-dropdown{position:absolute;right:0;top:calc(100% + 10px);z-index:20;width:min(260px,85vw);padding:12px;border:1px solid #34304c;border-radius:12px;background:#151827;box-shadow:0 15px 40px #0008}
+.profile-dropdown-user{padding:7px 8px 12px;border-bottom:1px solid #292d42;color:#f5f5ff}
+.profile-dropdown-user small{display:block;margin-top:5px;color:#999bb1;font-size:11px;overflow-wrap:anywhere}
+.profile-dropdown-usage{padding:12px 8px;color:#b9acdF;font-size:11px}
+.profile-dropdown>button{width:100%;padding:10px;border:0;border-radius:8px;background:#39202e;color:#ff9aaa;text-align:left;font-size:12px}
+@media(max-width:600px){.sidebar-history{margin-top:18px}.profile-dropdown{right:0}}
