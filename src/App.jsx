@@ -373,15 +373,25 @@ function App() {
             <span>RECENT CHATS</span>
             <button onClick={createNewChat} title="New chat">＋</button>
           </div>
-          {chatSessions.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8).map(session => (
-            <button
-              key={session.id}
-              className={session.id === activeChatId ? 'sidebar-chat-item selected' : 'sidebar-chat-item'}
-              onClick={() => { openChat(session); setMenuOpen(false) }}
-            >
-              <span>◈</span>
-              <span className="sidebar-chat-title">{session.title || 'New Chat'}</span>
-            </button>
+          {chatSessions.slice().sort((a, b) => b.updatedAt - a.updatedAt).map(session => (
+            <div key={session.id} className="sidebar-chat-row">
+              <button
+                className={session.id === activeChatId ? 'sidebar-chat-item selected' : 'sidebar-chat-item'}
+                onClick={() => { openChat(session); setMenuOpen(false) }}
+              >
+                <span>◈</span>
+                <span className="sidebar-chat-title">{session.title || 'New Chat'}</span>
+              </button>
+              <button className="sidebar-chat-delete" title="Delete chat"
+                onClick={() => {
+                  if (session.id === activeChatId) deleteCurrentChat()
+                  else {
+                    const remaining = chatSessions.filter(item => item.id !== session.id)
+                    setChatSessions(remaining)
+                    localStorage.setItem('atoz-chat-sessions', JSON.stringify(remaining))
+                  }
+                }}>×</button>
+            </div>
           ))}
           {chatSessions.length === 0 && <small className="sidebar-empty">No conversations yet</small>}
         </div>
@@ -478,20 +488,6 @@ function App() {
                 style={{ padding: '0 20px', border: 0, borderRadius: '12px', background: '#7045df', color: 'white', fontSize: '20px', opacity: loading || !prompt.trim() ? .5 : 1 }}>↑</button>
             </form>
 
-            <div style={{ marginTop: '14px', padding: '12px', background: '#111827', border: '1px solid #29334b', borderRadius: '14px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '10px' }}>
-                <strong style={{ color: 'white' }}>Chat History</strong>
-                <button onClick={createNewChat} style={{ background: '#7045df', color: 'white', border: 0, borderRadius: '9px', padding: '9px 12px', cursor: 'pointer' }}>＋ New Chat</button>
-              </div>
-              <div style={{ display: 'flex', gap: '8px', overflowX: 'auto', paddingBottom: '5px' }}>
-                {chatSessions.slice().sort((a, b) => b.updatedAt - a.updatedAt).map(session => (
-                  <button key={session.id} onClick={() => openChat(session)} style={{ flex: '0 0 auto', maxWidth: '190px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', padding: '9px 12px', borderRadius: '9px', border: session.id === activeChatId ? '1px solid #a78bfa' : '1px solid #374151', background: session.id === activeChatId ? '#34245f' : '#1f2937', color: 'white', cursor: 'pointer' }}>
-                    {session.title || 'New Chat'}
-                  </button>
-                ))}
-              </div>
-              <button onClick={deleteCurrentChat} disabled={!messages.length} style={{ marginTop: '8px', background: 'transparent', color: '#fb7185', border: 0, padding: '6px', cursor: messages.length ? 'pointer' : 'not-allowed', opacity: messages.length ? 1 : .45 }}>Delete current chat</button>
-            </div>
           </section>
         ) : active === 'AI Models' ? (
           <section style={{ padding: '25px 18px', maxWidth: '1100px', margin: 'auto', width: '100%' }}>
