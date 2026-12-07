@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import './index.css'
 
 const tools = [
@@ -78,6 +78,9 @@ function App() {
   const [authBusy, setAuthBusy] = useState(false)
   const [authError, setAuthError] = useState('')
   const [usage, setUsage] = useState(null)
+  const [chatSyncReady, setChatSyncReady] = useState(false)
+  const chatSessionsRef = useRef(chatSessions)
+  chatSessionsRef.current = chatSessions
 
   async function loadUsage() {
     try {
@@ -95,27 +98,158 @@ function App() {
     }
   }
 
+
   useEffect(() => {
-    if (!activeChatId) return
-    setChatSessions(prev => {
-      const firstUserMessage = messages.find(msg => msg.role === 'user')?.content || ''
-      const updated = prev.map(session => session.id === activeChatId ? {
-        ...session,
-        messages,
-        mode: active,
-        title: session.title === 'New Chat' && firstUserMessage
-          ? firstUserMessage.slice(0, 35) + (firstUserMessage.length > 35 ? '…' : '')
-          : session.title,
-        updatedAt: Date.now()
-      } : session)
+    if (!user) {
+      setChatSyncReady(false)
+      return
+    }
+
+    let cancelled = false
+    setChatSyncReady(false)
+
+    async function loadCloudChats() {
       try {
-        localStorage.setItem('atoz-chat-sessions', JSON.stringify(updated))
+        const response = await fetch('/api/chats', {
+          credentials: 'same-origin'
+        })
+        const data = await response.json()
+        if (!response.ok) throw new Error(data.error || 'Could not load chats')
+        if (cancelled) return
+
+        const cloudChats = (data.chats || []).map(chat => ({
+          id: chat.id,
+          title: chat.title || 'New Chat',
+          mode: chat.mode || 'AI Chat',
+          messages: Array.isArray(chat.messages) ? chat.messages : [],
+          createdAt: chat.created_at,
+          updatedAt: chat.updated_at
+        }))
+
+        const owner = localStorage.getItem('atoz-chat-owner')
+        const savedForUser = JSON.parse(
+          localStorage.getItem('atoz-chat-sessions-' + user.id) || 'null'
+        )
+        const localChats = owner && owner !== user.id
+          ? (Array.isArray(savedForUser) ? savedForUser : [])
+          : chatSessionsRef.current
+
+        const cloudIds = new Set(cloudChats.map(chat => chat.id))
+        const localOnly = localChats.filter(chat => !cloudIds.has(chat.id))
+
+        for (const chat of localOnly) {
+          const saveResponse = await fetch(
+            '/api/chats/' + encodeURIComponent(chat.id),
+            {
+              method: 'PUT',
+              credentials: 'same-origin',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(chat)
+            }
+          )
+          if (!saveResponse.ok) {
+            throw new Error('Could not migrate previous chat history')
+          }
+        }
+
+        if (cancelled) return
+
+        const merged = [...cloudChats, ...localOnly]
+          .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+
+        chatSessionsRef.current = merged
+        setChatSessions(merged)
+
+        localStorage.setItem('atoz-chat-owner', user.id)
+        localStorage.setItem('atoz-chat-sessions-' + user.id, JSON.stringify(merged))
+        localStorage.setItem('atoz-chat-sessions', JSON.stringify(merged))
+
+        const selected = merged.find(chat => chat.id === activeChatId) || merged[0]
+        if (selected) {
+          setActiveChatId(selected.id)
+          setMessages(selected.messages || [])
+          setActive(selected.mode || 'AI Chat')
+        } else {
+          setMessages([])
+        }
       } catch (err) {
-        console.warn('Could not save chat sessions:', err)
+        console.error('Cloud chat sync error:', err.message)
+        if (!cancelled) setError('Chat sync: ' + err.message)
+      } finally {
+        if (!cancelled) setChatSyncReady(true)
       }
-      return updated
-    })
-  }, [messages, activeChatId, active])
+    }
+
+    loadCloudChats()
+    return () => { cancelled = true }
+  }, [user])
+
+  useEffect(() => {
+    if (!user || !chatSyncReady || !activeChatId) return
+
+    const current = chatSessionsRef.current
+    const existing = current.find(chat => chat.id === activeChatId)
+    if (!existing) return
+
+    const firstUserMessage = messages.find(
+      msg => msg.role === 'user'
+    )?.content || ''
+
+    const safeMode = [
+      'AI Chat', 'AI Coding', 'AI Writing', 'AI Assistant'
+    ].includes(active) ? active : (existing.mode || 'AI Chat')
+
+    const updatedChat = {
+      ...existing,
+      messages,
+      mode: safeMode,
+      title: existing.title === 'New Chat' && firstUserMessage
+        ? firstUserMessage.slice(0, 35) +
+          (firstUserMessage.length > 35 ? '…' : '')
+        : existing.title,
+      updatedAt: Date.now()
+    }
+
+    const updatedSessions = current.map(chat =>
+      chat.id === activeChatId ? updatedChat : chat
+    )
+
+    chatSessionsRef.current = updatedSessions
+    setChatSessions(updatedSessions)
+
+    try {
+      localStorage.setItem('atoz-chat-sessions', JSON.stringify(updatedSessions))
+      localStorage.setItem(
+        'atoz-chat-sessions-' + user.id,
+        JSON.stringify(updatedSessions)
+      )
+    } catch (err) {
+      console.warn('Local chat cache error:', err.message)
+    }
+
+    const timer = setTimeout(async () => {
+      try {
+        const response = await fetch(
+          '/api/chats/' + encodeURIComponent(updatedChat.id),
+          {
+            method: 'PUT',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(updatedChat)
+          }
+        )
+        if (!response.ok) {
+          const details = await response.text()
+          throw new Error(`HTTP ${response.status}: ${details}`)
+        }
+      } catch (err) {
+        console.error('Cloud chat save error:', err.message)
+        setError('Chat save: ' + err.message)
+      }
+    }, 500)
+
+    return () => clearTimeout(timer)
+  }, [messages, activeChatId, active, user, chatSyncReady])
 
   function createNewChat() {
     const chat = {
@@ -140,6 +274,12 @@ function App() {
   }
 
   function deleteCurrentChat() {
+    if (user && activeChatId) {
+      fetch('/api/chats/' + encodeURIComponent(activeChatId), {
+        method: 'DELETE',
+        credentials: 'same-origin'
+      }).catch(err => console.error('Cloud delete error:', err.message))
+    }
     const remaining = chatSessions.filter(session => session.id !== activeChatId)
     if (remaining.length) {
       setChatSessions(remaining)
@@ -153,6 +293,33 @@ function App() {
       createNewChat()
     }
     setError('')
+  }
+
+  async function deleteChatById(chatId) {
+    try {
+      if (user) {
+        const response = await fetch(
+          '/api/chats/' + encodeURIComponent(chatId),
+          { method: 'DELETE', credentials: 'same-origin' }
+        )
+        if (!response.ok) throw new Error('Could not delete cloud chat')
+      }
+
+      const remaining = chatSessionsRef.current.filter(
+        chat => chat.id !== chatId
+      )
+      chatSessionsRef.current = remaining
+      setChatSessions(remaining)
+      localStorage.setItem('atoz-chat-sessions', JSON.stringify(remaining))
+      if (user) {
+        localStorage.setItem(
+          'atoz-chat-sessions-' + user.id,
+          JSON.stringify(remaining)
+        )
+      }
+    } catch (err) {
+      setError(err.message || 'Could not delete chat')
+    }
   }
 
   async function submitAuth(e) {
@@ -199,6 +366,7 @@ function App() {
     }
     setUser(null)
     setUsage(null)
+    setChatSyncReady(false)
     setMessages([])
     setAuthMode('login')
     setAuthError('')
@@ -385,11 +553,7 @@ function App() {
               <button className="sidebar-chat-delete" title="Delete chat"
                 onClick={() => {
                   if (session.id === activeChatId) deleteCurrentChat()
-                  else {
-                    const remaining = chatSessions.filter(item => item.id !== session.id)
-                    setChatSessions(remaining)
-                    localStorage.setItem('atoz-chat-sessions', JSON.stringify(remaining))
-                  }
+                  else deleteChatById(session.id)
                 }}>×</button>
             </div>
           ))}

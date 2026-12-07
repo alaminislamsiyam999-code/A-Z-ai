@@ -1,6 +1,12 @@
 import 'dotenv/config'
 import express from 'express'
-import { registerAuthRoutes, requireAuth, reserveDailyUsage, releaseDailyUsage } from './auth.js'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { registerAuthRoutes, requireAuth, reserveDailyUsage, releaseDailyUsage, getUserChats, saveUserChat, deleteUserChat } from './auth.js'
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = path.dirname(__filename)
+const DIST_DIR = path.resolve(__dirname, '../dist')
 
 const app = express()
 app.use(express.json())
@@ -53,6 +59,82 @@ app.get('/api/models', async (req, res) => {
   }
 })
 
+
+app.get('/api/chats', requireAuth, async (req, res) => {
+  try {
+    const chats = await getUserChats(req.user.id)
+    res.json({ chats })
+  } catch (error) {
+    console.error('Chat history load error:', error.message)
+    res.status(500).json({ error: 'Could not load chat history.' })
+  }
+})
+
+app.put('/api/chats/:id', requireAuth, async (req, res) => {
+  try {
+    const { title, mode, messages, createdAt, updatedAt } = req.body || {}
+    const id = req.params.id
+
+    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid chat ID.' })
+    }
+
+    const allowedModes = ['AI Chat', 'AI Coding', 'AI Writing', 'AI Assistant']
+    if (typeof title !== 'string' || title.length > 200 ||
+        !allowedModes.includes(mode) ||
+        !Array.isArray(messages) || messages.length > 100) {
+      return res.status(400).json({ error: 'Invalid chat data.' })
+    }
+
+    const safeMessages = []
+    for (const item of messages) {
+      if (!item || !['user', 'assistant'].includes(item.role) ||
+          typeof item.content !== 'string' || item.content.length > 20000) {
+        return res.status(400).json({ error: 'Invalid message in chat.' })
+      }
+      safeMessages.push({ role: item.role, content: item.content })
+    }
+
+    const now = Date.now()
+    await saveUserChat(req.user.id, {
+      id,
+      title: title.trim() || 'New Chat',
+      mode,
+      messages: safeMessages,
+      createdAt: Number.isSafeInteger(createdAt) ? createdAt : now,
+      updatedAt: Number.isSafeInteger(updatedAt) ? updatedAt : now
+    })
+
+    res.json({ success: true })
+  } catch (error) {
+    console.error('Chat history save error:', {
+      message: error.message,
+      code: error.code,
+      details: error.details,
+      hint: error.hint,
+      status: error.status
+    })
+    res.status(error.status || 500).json({
+      error: error.status === 403 ? 'Chat access denied.' : 'Could not save chat.'
+    })
+  }
+})
+
+app.delete('/api/chats/:id', requireAuth, async (req, res) => {
+  try {
+    const id = req.params.id
+    if (!/^[a-zA-Z0-9_-]{1,100}$/.test(id)) {
+      return res.status(400).json({ error: 'Invalid chat ID.' })
+    }
+
+    await deleteUserChat(req.user.id, id)
+    res.json({ success: true })
+  } catch (error) {
+    console.error('Chat history delete error:', error.message)
+    res.status(500).json({ error: 'Could not delete chat.' })
+  }
+})
+
 app.post('/api/chat', requireAuth, async (req, res) => {
   let reservation = null
 
@@ -86,7 +168,7 @@ app.post('/api/chat', requireAuth, async (req, res) => {
       return res.status(500).json({ error: 'Backend API key is not configured' })
     }
 
-    reservation = reserveDailyUsage(req.user.id)
+    reservation = await reserveDailyUsage(req.user.id)
 
     if (!reservation.allowed) {
       return res.status(429).json({
@@ -118,7 +200,7 @@ app.post('/api/chat', requireAuth, async (req, res) => {
     const data = await response.json()
 
     if (!response.ok) {
-      releaseDailyUsage(req.user.id, reservation.date)
+      await releaseDailyUsage(req.user.id, reservation.date)
       reservation = null
 
       console.error('Provider error status:', response.status)
@@ -139,7 +221,7 @@ app.post('/api/chat', requireAuth, async (req, res) => {
   } catch (error) {
     if (reservation?.allowed) {
       try {
-        releaseDailyUsage(req.user.id, reservation.date)
+        await releaseDailyUsage(req.user.id, reservation.date)
       } catch (usageError) {
         console.error('Usage rollback error:', usageError.message)
       }
@@ -150,6 +232,21 @@ app.post('/api/chat', requireAuth, async (req, res) => {
       error: 'Could not connect to AI server'
     })
   }
+})
+
+app.use(express.static(DIST_DIR))
+
+app.get('/', (req, res, next) => {
+  res.sendFile(path.join(DIST_DIR, 'index.html'), (error) => {
+    if (error) next(error)
+  })
+})
+
+app.get('*splat', (req, res, next) => {
+  if (req.path.startsWith('/api/')) return next()
+  res.sendFile(path.join(DIST_DIR, 'index.html'), (error) => {
+    if (error) next(error)
+  })
 })
 
 const PORT = process.env.PORT || 3002

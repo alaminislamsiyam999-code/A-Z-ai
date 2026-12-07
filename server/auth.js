@@ -1,77 +1,33 @@
-import { DatabaseSync } from 'node:sqlite'
+import 'dotenv/config'
+import { createClient } from '@supabase/supabase-js'
 import {
   randomBytes,
   createHash,
   scryptSync,
   timingSafeEqual
 } from 'node:crypto'
-import { mkdirSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
 
-const dbPath = resolve(process.env.DB_PATH || './data/a-to-z-ai.sqlite')
-mkdirSync(dirname(dbPath), { recursive: true })
+const SUPABASE_URL = process.env.SUPABASE_URL
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY
 
-const db = new DatabaseSync(dbPath)
-db.exec('PRAGMA journal_mode = WAL')
-db.exec('PRAGMA foreign_keys = ON')
+if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
+  throw new Error('SUPABASE_URL and SUPABASE_SECRET_KEY are required.')
+}
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id TEXT PRIMARY KEY,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-    password_hash TEXT NOT NULL,
-    created_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS sessions (
-    token_hash TEXT PRIMARY KEY,
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    expires_at INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-  );
-
-  CREATE TABLE IF NOT EXISTS daily_usage (
-    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    usage_date TEXT NOT NULL,
-    message_count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (user_id, usage_date)
-  );
-`)
+const supabase = createClient(SUPABASE_URL, SUPABASE_SECRET_KEY, {
+  auth: {
+    persistSession: false,
+    autoRefreshToken: false
+  }
+})
 
 const SESSION_DAYS = 30
-const FREE_DAILY_LIMIT = Math.max(
-  1,
-  Number.parseInt(process.env.FREE_DAILY_MESSAGE_LIMIT || '50', 10) || 50
-)
-
+const FREE_DAILY_LIMIT = Number(process.env.FREE_DAILY_LIMIT || 50)
+const COOKIE_NAME = 'atoz_session'
 const attempts = new Map()
-const hashToken = token =>
-  createHash('sha256').update(token).digest('hex')
 
-function getCookie(req, name) {
-  const cookies = (req.headers.cookie || '').split(';')
-  for (const item of cookies) {
-    const [key, ...value] = item.trim().split('=')
-    if (key === name) return decodeURIComponent(value.join('='))
-  }
-  return null
-}
-
-function setSessionCookie(res, token) {
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : ''
-  res.setHeader(
-    'Set-Cookie',
-    `atoz_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_DAYS * 86400}${secure}`
-  )
-}
-
-function clearSessionCookie(res) {
-  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : ''
-  res.setHeader(
-    'Set-Cookie',
-    `atoz_session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`
-  )
+function hashToken(token) {
+  return createHash('sha256').update(token).digest('hex')
 }
 
 function publicUser(user) {
@@ -83,222 +39,366 @@ function publicUser(user) {
   }
 }
 
-function createSession(userId, res) {
-  const token = randomBytes(32).toString('hex')
-  const now = Date.now()
-  const expiresAt = now + SESSION_DAYS * 86400000
+function getCookie(req) {
+  const cookies = req.headers.cookie || ''
+  const item = cookies
+    .split(';')
+    .map(value => value.trim())
+    .find(value => value.startsWith(`${COOKIE_NAME}=`))
 
-  db.prepare(`
-    INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
-    VALUES (?, ?, ?, ?)
-  `).run(hashToken(token), userId, expiresAt, now)
-
-  setSessionCookie(res, token)
+  return item ? item.slice(COOKIE_NAME.length + 1) : null
 }
 
-function getCurrentUser(req) {
-  const token = getCookie(req, 'atoz_session')
-  if (!token || !/^[a-f0-9]{64}$/.test(token)) return null
-
-  const session = db.prepare(`
-    SELECT users.id, users.name, users.email, users.created_at
-    FROM sessions
-    JOIN users ON users.id = sessions.user_id
-    WHERE sessions.token_hash = ? AND sessions.expires_at > ?
-  `).get(hashToken(token), Date.now())
-
-  return session || null
+function setSessionCookie(res, token) {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : ''
+  res.setHeader(
+    'Set-Cookie',
+    `${COOKIE_NAME}=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_DAYS * 86400}${secure}`
+  )
 }
 
-function rateLimited(req, res, action) {
-  const key = `${action}:${req.ip || req.socket.remoteAddress || 'unknown'}`
-  const now = Date.now()
-  const entry = attempts.get(key) || { count: 0, started: now }
-
-  if (now - entry.started > 15 * 60 * 1000) {
-    entry.count = 0
-    entry.started = now
-  }
-
-  entry.count += 1
-  attempts.set(key, entry)
-
-  if (entry.count > 10) {
-    res.status(429).json({ error: 'Too many attempts. Please try again later.' })
-    return true
-  }
-  return false
-}
-
-export function requireAuth(req, res, next) {
-  console.log('[AUTH CHECK]', req.method, req.path, 'cookie present:', Boolean(req.headers.cookie))
-  const user = getCurrentUser(req)
-  if (!user) {
-    console.log('[AUTH BLOCKED] No valid session')
-    return res.status(401).json({ error: 'Please log in to continue.' })
-  }
-  console.log('[AUTH PASSED]', user.id)
-  req.user = user
-  next()
+function clearSessionCookie(res) {
+  const secure = process.env.NODE_ENV === 'production' ? '; Secure' : ''
+  res.setHeader(
+    'Set-Cookie',
+    `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure}`
+  )
 }
 
 function getUsageDate() {
   return new Date(Date.now() + 6 * 60 * 60 * 1000)
-    .toISOString().slice(0, 10)
+    .toISOString()
+    .slice(0, 10)
 }
 
-export function reserveDailyUsage(userId) {
-  const date = getUsageDate()
-  const row = db.prepare(`
-    INSERT INTO daily_usage (user_id, usage_date, message_count)
-    VALUES (?, ?, 1)
-    ON CONFLICT(user_id, usage_date)
-    DO UPDATE SET message_count = message_count + 1
-    WHERE message_count < ?
-    RETURNING message_count
-  `).get(userId, date, FREE_DAILY_LIMIT)
+function rateLimited(req, res) {
+  const key = req.ip || 'unknown'
+  const now = Date.now()
+  const entry = attempts.get(key)
 
-  if (!row) {
-    const current = db.prepare(`
-      SELECT message_count FROM daily_usage
-      WHERE user_id = ? AND usage_date = ?
-    `).get(userId, date)
-
-    return {
-      allowed: false,
-      used: current?.message_count || 0,
-      dailyLimit: FREE_DAILY_LIMIT,
-      remaining: 0,
-      date
-    }
+  if (!entry || now - entry.start > 15 * 60 * 1000) {
+    attempts.set(key, { start: now, count: 1 })
+    return false
   }
 
+  entry.count++
+
+  if (entry.count > 10) {
+    res.status(429).json({
+      error: 'Too many attempts. Please try again later.'
+    })
+    return true
+  }
+
+  return false
+}
+
+async function createSession(userId, res) {
+  const token = randomBytes(32).toString('hex')
+  const now = Date.now()
+
+  const { error } = await supabase
+    .from('sessions')
+    .insert({
+      token_hash: hashToken(token),
+      user_id: userId,
+      expires_at: now + SESSION_DAYS * 86400000,
+      created_at: now
+    })
+
+  if (error) throw error
+
+  setSessionCookie(res, token)
+}
+
+export async function getCurrentUser(req) {
+  const token = getCookie(req)
+
+  if (!token || !/^[a-f0-9]{64}$/i.test(token)) {
+    return null
+  }
+
+  const { data: session, error: sessionError } = await supabase
+    .from('sessions')
+    .select('user_id')
+    .eq('token_hash', hashToken(token))
+    .gt('expires_at', Date.now())
+    .maybeSingle()
+
+  if (sessionError) throw sessionError
+  if (!session) return null
+
+  const { data: user, error: userError } = await supabase
+    .from('users')
+    .select('id,name,email,created_at')
+    .eq('id', session.user_id)
+    .maybeSingle()
+
+  if (userError) throw userError
+
+  return user ? publicUser(user) : null
+}
+
+export async function requireAuth(req, res, next) {
+  try {
+    const user = await getCurrentUser(req)
+
+    if (!user) {
+      return res.status(401).json({ error: 'Please log in to continue.' })
+    }
+
+    req.user = user
+    next()
+  } catch (error) {
+    console.error('Authentication error:', error.message)
+    res.status(503).json({
+      error: 'Authentication service temporarily unavailable.'
+    })
+  }
+}
+
+export async function reserveDailyUsage(userId) {
+  const date = getUsageDate()
+
+  const { data, error } = await supabase.rpc('reserve_daily_usage', {
+    p_user_id: userId,
+    p_usage_date: date,
+    p_limit: FREE_DAILY_LIMIT
+  })
+
+  if (error) throw error
+
+  const result = Array.isArray(data) ? data[0] : data
+
+  if (!result) throw new Error('Usage reservation returned no result.')
+
   return {
-    allowed: true,
-    used: row.message_count,
+    allowed: result.allowed,
+    used: result.used,
     dailyLimit: FREE_DAILY_LIMIT,
-    remaining: Math.max(0, FREE_DAILY_LIMIT - row.message_count),
+    remaining: Math.max(0, FREE_DAILY_LIMIT - result.used),
     date
   }
 }
 
-export function releaseDailyUsage(userId, date) {
-  db.prepare(`
-    UPDATE daily_usage
-    SET message_count = MAX(0, message_count - 1)
-    WHERE user_id = ? AND usage_date = ?
-  `).run(userId, date)
+export async function releaseDailyUsage(userId, date) {
+  const { error } = await supabase.rpc('release_daily_usage', {
+    p_user_id: userId,
+    p_usage_date: date
+  })
+
+  if (error) throw error
+}
+
+
+export async function getUserChats(userId) {
+  const { data, error } = await supabase
+    .from('chat_sessions')
+    .select('id,title,mode,messages,created_at,updated_at')
+    .eq('user_id', userId)
+    .order('updated_at', { ascending: false })
+
+  if (error) throw error
+  return data || []
+}
+
+export async function saveUserChat(userId, chat) {
+  const { data: existing, error: lookupError } = await supabase
+    .from('chat_sessions')
+    .select('user_id')
+    .eq('id', chat.id)
+    .maybeSingle()
+
+  if (lookupError) throw lookupError
+  if (existing && existing.user_id !== userId) {
+    const error = new Error('Chat access denied')
+    error.status = 403
+    throw error
+  }
+
+  const { error } = await supabase
+    .from('chat_sessions')
+    .upsert({
+      id: chat.id,
+      user_id: userId,
+      title: chat.title,
+      mode: chat.mode,
+      messages: chat.messages,
+      created_at: chat.createdAt,
+      updated_at: chat.updatedAt
+    }, { onConflict: 'id' })
+
+  if (error) throw error
+}
+
+export async function deleteUserChat(userId, chatId) {
+  const { error } = await supabase
+    .from('chat_sessions')
+    .delete()
+    .eq('id', chatId)
+    .eq('user_id', userId)
+
+  if (error) throw error
 }
 
 export function registerAuthRoutes(app) {
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now())
-
-  app.post('/api/auth/register', (req, res) => {
-    if (rateLimited(req, res, 'register')) return
-
-    const name = typeof req.body?.name === 'string' ? req.body.name.trim() : ''
-    const email = typeof req.body?.email === 'string'
-      ? req.body.email.trim().toLowerCase()
-      : ''
-    const password = req.body?.password
-
-    if (name.length < 2 || name.length > 60) {
-      return res.status(400).json({ error: 'Name must be 2–60 characters.' })
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) {
-      return res.status(400).json({ error: 'Enter a valid email address.' })
-    }
-    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
-      return res.status(400).json({ error: 'Password must be 8–128 characters.' })
-    }
+  app.post('/api/auth/register', async (req, res) => {
+    if (rateLimited(req, res)) return
 
     try {
+      const name = String(req.body?.name || '').trim()
+      const email = String(req.body?.email || '').trim().toLowerCase()
+      const password = String(req.body?.password || '')
+
+      if (name.length < 2 || name.length > 60) {
+        return res.status(400).json({ error: 'Name must be 2–60 characters.' })
+      }
+
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ error: 'Enter a valid email address.' })
+      }
+
+      if (password.length < 8 || password.length > 128) {
+        return res.status(400).json({
+          error: 'Password must be 8–128 characters.'
+        })
+      }
+
       const id = randomBytes(16).toString('hex')
       const salt = randomBytes(16).toString('hex')
       const derived = scryptSync(password, salt, 64).toString('hex')
-      const passwordHash = `${salt}:${derived}`
+      const now = Date.now()
 
-      db.prepare(`
-        INSERT INTO users (id, name, email, password_hash, created_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(id, name, email, passwordHash, Date.now())
+      const { data: user, error } = await supabase
+        .from('users')
+        .insert({
+          id,
+          name,
+          email,
+          password_hash: `${salt}:${derived}`,
+          created_at: now
+        })
+        .select('id,name,email,created_at')
+        .single()
 
-      const user = db.prepare(
-        'SELECT id, name, email, created_at FROM users WHERE id = ?'
-      ).get(id)
+      if (error) {
+        if (error.code === '23505') {
+          return res.status(409).json({ error: 'Email already registered.' })
+        }
+        throw error
+      }
 
-      createSession(id, res)
+      await createSession(user.id, res)
+
       return res.status(201).json({ user: publicUser(user) })
     } catch (error) {
-      if (error.code === 'ERR_SQLITE_ERROR' || /UNIQUE constraint failed/i.test(error.message)) {
-        return res.status(409).json({ error: 'An account with this email may already exist.' })
-      }
       console.error('Registration error:', error.message)
-      return res.status(500).json({ error: 'Could not create account.' })
+      return res.status(500).json({ error: 'Registration failed.' })
     }
   })
 
-  app.post('/api/auth/login', (req, res) => {
-    if (rateLimited(req, res, 'login')) return
+  app.post('/api/auth/login', async (req, res) => {
+    if (rateLimited(req, res)) return
 
-    const email = typeof req.body?.email === 'string'
-      ? req.body.email.trim().toLowerCase()
-      : ''
-    const password = req.body?.password
+    try {
+      const email = String(req.body?.email || '').trim().toLowerCase()
+      const password = String(req.body?.password || '')
 
-    if (!email || typeof password !== 'string' || password.length > 128) {
-      return res.status(400).json({ error: 'Email and password are required.' })
+      const { data: user, error } = await supabase
+        .from('users')
+        .select('*')
+        .eq('email', email)
+        .maybeSingle()
+
+      if (error) throw error
+
+      if (!user) {
+        return res.status(401).json({ error: 'Invalid email or password.' })
+      }
+
+      const [salt, storedHash] = String(user.password_hash).split(':')
+      if (!salt || !storedHash || !/^[a-f0-9]+$/i.test(storedHash)) {
+        return res.status(401).json({ error: 'Invalid email or password.' })
+      }
+
+      const derived = scryptSync(password, salt, 64)
+      const expected = Buffer.from(storedHash, 'hex')
+
+      if (
+        expected.length !== derived.length ||
+        !timingSafeEqual(derived, expected)
+      ) {
+        return res.status(401).json({ error: 'Invalid email or password.' })
+      }
+
+      await createSession(user.id, res)
+
+      return res.json({ user: publicUser(user) })
+    } catch (error) {
+      console.error('Login error:', error.message)
+      return res.status(500).json({ error: 'Login failed.' })
     }
-
-    const user = db.prepare(
-      'SELECT * FROM users WHERE email = ?'
-    ).get(email)
-
-    if (!user) {
-      return res.status(401).json({ error: 'Invalid email or password.' })
-    }
-
-    const [salt, storedHash] = user.password_hash.split(':')
-    const actualHash = scryptSync(password, salt, 64)
-    const expectedHash = Buffer.from(storedHash, 'hex')
-
-    if (actualHash.length !== expectedHash.length ||
-        !timingSafeEqual(actualHash, expectedHash)) {
-      return res.status(401).json({ error: 'Invalid email or password.' })
-    }
-
-    createSession(user.id, res)
-    return res.json({ user: publicUser(user) })
   })
 
-  app.post('/api/auth/logout', (req, res) => {
-    const token = getCookie(req, 'atoz_session')
-    if (token && /^[a-f0-9]{64}$/.test(token)) {
-      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token))
+  app.post('/api/auth/logout', async (req, res) => {
+    const token = getCookie(req)
+
+    try {
+      if (token && /^[a-f0-9]{64}$/i.test(token)) {
+        const { error } = await supabase
+          .from('sessions')
+          .delete()
+          .eq('token_hash', hashToken(token))
+
+        if (error) throw error
+      }
+
+      clearSessionCookie(res)
+      return res.json({ success: true })
+    } catch (error) {
+      console.error('Logout error:', error.message)
+      clearSessionCookie(res)
+      return res.status(500).json({ error: 'Logout failed.' })
     }
-    clearSessionCookie(res)
-    res.json({ success: true })
   })
 
-  app.get('/api/auth/me', (req, res) => {
-    const user = getCurrentUser(req)
-    res.json({ user: user ? publicUser(user) : null })
+  app.get('/api/auth/me', async (req, res) => {
+    try {
+      const user = await getCurrentUser(req)
+      return res.json({ user })
+    } catch (error) {
+      console.error('Session check error:', error.message)
+      return res.status(503).json({
+        error: 'Authentication service temporarily unavailable.'
+      })
+    }
   })
 
-  app.get('/api/usage', requireAuth, (req, res) => {
-    const today = getUsageDate()
-    const usage = db.prepare(`
-      SELECT message_count FROM daily_usage
-      WHERE user_id = ? AND usage_date = ?
-    `).get(req.user.id, today)
+  app.get('/api/usage', requireAuth, async (req, res) => {
+    try {
+      const date = getUsageDate()
 
-    const used = usage?.message_count || 0
-    res.json({
-      plan: 'free',
-      date: today,
-      used,
-      dailyLimit: FREE_DAILY_LIMIT,
-      remaining: Math.max(0, FREE_DAILY_LIMIT - used)
-    })
+      const { data, error } = await supabase
+        .from('daily_usage')
+        .select('message_count')
+        .eq('user_id', req.user.id)
+        .eq('usage_date', date)
+        .maybeSingle()
+
+      if (error) throw error
+
+      const used = data?.message_count || 0
+
+      return res.json({
+        plan: 'free',
+        date,
+        used,
+        dailyLimit: FREE_DAILY_LIMIT,
+        remaining: Math.max(0, FREE_DAILY_LIMIT - used)
+      })
+    } catch (error) {
+      console.error('Usage error:', error.message)
+      return res.status(500).json({ error: 'Could not load usage.' })
+    }
   })
 }
